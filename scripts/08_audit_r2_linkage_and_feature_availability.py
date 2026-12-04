@@ -39,8 +39,12 @@ EVT_PX = {"3974", "1753", "1754", "61645"} | {
 THROMBOLYSIS_HISTORY_DX = {"V4588", "Z9282"}
 
 
+def ident(s):
+    return s.astype("string").str.strip()
+
+
 def norm(s):
-    return s.astype("string").str.strip().str.upper()
+    return ident(s).str.upper()
 
 
 def codes(s):
@@ -53,7 +57,7 @@ def window(s):
 
 
 def keys(frame):
-    return set(zip(norm(frame["PATID"]), norm(frame["ENCOUNTERID"])))
+    return set(zip(ident(frame["PATID"]), ident(frame["ENCOUNTERID"])))
 
 
 def load_local(path, required, optional=()):
@@ -79,13 +83,13 @@ def main():
     if ehr["patient_id"].isna().any() or ehr["patient_id"].duplicated().any():
         raise ValueError("Expected one nonmissing patient identifier per selected EHR row")
     registry = pd.read_csv(a.registry, dtype={"FIN": "string"})
-    registry = registry.loc[window(registry["Admit Date"]) & norm(registry["Type"]).eq("ISCHEMIC")].copy()
+    registry = registry.loc[window(registry["Admit Date"].astype("string").str.split().str[0]) & norm(registry["Type"]).eq("ISCHEMIC")].copy()
     conv = pd.read_csv(a.registry_conversion, dtype={"FIN": "string", "PAT_ID": "string"})
     truth = registry_patient_ids_from_fin_crosswalk(registry, conv)
-    truth_set = set(norm(truth))
+    truth_set = set(ident(truth))
     # Separate mapping failure from repeated records / repeated patients.
-    rfin = norm(registry["FIN"])
-    cv = conv.assign(FIN=norm(conv["FIN"]), PAT_ID=norm(conv["PAT_ID"]))
+    rfin = ident(registry["FIN"])
+    cv = conv.assign(FIN=ident(conv["FIN"]), PAT_ID=ident(conv["PAT_ID"]))
     cv = cv.loc[cv["FIN"].notna() & cv["FIN"].ne("") & cv["PAT_ID"].str.startswith("PSU", na=False)]
     mapped = rfin.notna() & rfin.ne("") & rfin.isin(cv["FIN"])
     ambiguous = cv.groupby("FIN")["PAT_ID"].nunique()
@@ -103,17 +107,29 @@ def main():
     out["missed_linked_registry"] = len(truth_set) - out["matched_registry"]
     out["linked_registry_capture_pct"] = 100 * out["matched_registry"] / len(truth_set)
     print(out.to_string(index=False))
+    checkpoint = pd.read_csv(Path(__file__).resolve().parents[1] / "reference" / "center1_linked_reviewer_expected.csv")
+    comparison = out.merge(checkpoint, on="definition", suffixes=("_observed", "_expected"), validate="one_to_one")
+    exact = (
+        len(registry) == 712 and len(truth_set) == 702 and len(ehr) == 921
+        and len(comparison) == len(checkpoint) == len(out) == 10
+        and all(comparison[f"{name}_observed"].eq(comparison[f"{name}_expected"]).all()
+                for name in ("definition_positive", "matched_registry"))
+    )
+    print("Exact R1 linked checkpoint match:", exact)
+    if not exact:
+        print("STOP: reconcile the input cohort and mapping before using new results.")
+        return
     print("Capture is conditional on linkage and patient-level membership, not encounter-level sensitivity.")
     print("Full registry eligibility and event concordance are not established by this audit.")
 
     dx = load_local(a.data_dir / "diagnosis.parquet", ["PATID", "ENCOUNTERID", "DX"], ["DX_SOURCE", "PDX", "DX_TYPE"])
     px = load_local(a.data_dir / "procedures.parquet", ["PATID", "ENCOUNTERID", "PX"], ["PX_TYPE"])
-    pairs = list(zip(norm(ehr["patient_id"]), norm(ehr["encounter_id"])))
+    pairs = list(zip(ident(ehr["patient_id"]), ident(ehr["encounter_id"])))
     # Match historical index encounter, not other visits of the same patient.
     index_keys = set(pairs)
-    ref_mask = norm(ehr["patient_id"]).isin(truth_set)
-    dx_keys = pd.Series(list(zip(norm(dx["PATID"]), norm(dx["ENCOUNTERID"]))), index=dx.index)
-    px_keys = pd.Series(list(zip(norm(px["PATID"]), norm(px["ENCOUNTERID"]))), index=px.index)
+    ref_mask = ident(ehr["patient_id"]).isin(truth_set)
+    dx_keys = pd.Series(list(zip(ident(dx["PATID"]), ident(dx["ENCOUNTERID"]))), index=dx.index)
+    px_keys = pd.Series(list(zip(ident(px["PATID"]), ident(px["ENCOUNTERID"]))), index=px.index)
     dx = dx.loc[dx_keys.isin(index_keys)].copy()
     px = px.loc[px_keys.isin(index_keys)].copy()
     stroke_codes = {x.replace(".", "").upper() for x in (*ISCHEMIC_STROKE_ICD9, *ISCHEMIC_STROKE_ICD10)}
