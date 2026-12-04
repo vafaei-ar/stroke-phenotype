@@ -23,6 +23,7 @@ import pyarrow.parquet as pq
 from stroke_phenotype.codes import ISCHEMIC_STROKE_ICD9, ISCHEMIC_STROKE_ICD10
 from stroke_phenotype.cohort import select_first_qualifying_encounter
 from stroke_phenotype.linkage import (
+    _resolve_column,
     linked_patient_precision,
     registry_patient_ids_from_fin_crosswalk,
 )
@@ -82,9 +83,26 @@ def main():
     ehr = select_first_qualifying_encounter(ehr, patient_col="patient_id", date_col="admit_date")
     if ehr["patient_id"].isna().any() or ehr["patient_id"].duplicated().any():
         raise ValueError("Expected one nonmissing patient identifier per selected EHR row")
-    registry = pd.read_csv(a.registry, dtype={"FIN": "string"})
+    registry_header = pd.read_csv(a.registry, nrows=0)
+    registry_fin_col = _resolve_column(registry_header, "FIN", table="registry")
+    registry_date_col = _resolve_column(registry_header, "Admit Date", table="registry")
+    registry_type_col = _resolve_column(registry_header, "Type", table="registry")
+    registry = pd.read_csv(a.registry, dtype={registry_fin_col: "string"}, low_memory=False)
+    registry = registry.rename(columns={
+        registry_fin_col: "FIN", registry_date_col: "Admit Date", registry_type_col: "Type",
+    })
     registry = registry.loc[window(registry["Admit Date"].astype("string").str.split().str[0]) & norm(registry["Type"]).eq("ISCHEMIC")].copy()
-    conv = pd.read_csv(a.registry_conversion, dtype={"FIN": "string", "PAT_ID": "string"})
+    # Resolve actual header names before loading identifier columns as strings.
+    # The historical linkage helper already accepts PATID/PAT ID/PAT_ID aliases.
+    conv_header = pd.read_csv(a.registry_conversion, nrows=0)
+    conv_fin_col = _resolve_column(conv_header, "FIN", table="conversion")
+    conv_patient_col = _resolve_column(conv_header, "PAT_ID", table="conversion")
+    conv = pd.read_csv(
+        a.registry_conversion,
+        usecols=[conv_fin_col, conv_patient_col],
+        dtype={conv_fin_col: "string", conv_patient_col: "string"},
+        low_memory=False,
+    ).rename(columns={conv_fin_col: "FIN", conv_patient_col: "PAT_ID"})
     truth = registry_patient_ids_from_fin_crosswalk(registry, conv)
     truth_set = set(ident(truth))
     # Separate mapping failure from repeated records / repeated patients.
