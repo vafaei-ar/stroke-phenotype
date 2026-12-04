@@ -22,6 +22,7 @@ import pyarrow.parquet as pq
 
 from stroke_phenotype.codes import ISCHEMIC_STROKE_ICD9, ISCHEMIC_STROKE_ICD10
 from stroke_phenotype.cohort import select_first_qualifying_encounter
+from stroke_phenotype.definitions import phenotype_masks
 from stroke_phenotype.linkage import (
     _resolve_column,
     linked_patient_precision,
@@ -70,12 +71,100 @@ def load_local(path, required, optional=()):
     return pd.read_parquet(path, columns=cols)
 
 
+def report_extensions(ehr, dx, px, pairs, ref_mask, truth_n):
+    """Compare a small set of candidate rules on the unchanged linked cohort.
+
+    Require code-system agreement for the additional feature screens. These are
+    structured code signals, not adjudicated imaging or treatment indicators.
+    Reperfusion codes can miss procedures and can represent other indications.
+    """
+    if "PX_TYPE" not in px or "DX_TYPE" not in dx or "DX_SOURCE" not in dx:
+        print("EXTENSIONS NOT EVALUABLE: PX_TYPE, DX_TYPE and DX_SOURCE are required.")
+        return
+    px_code, px_type = codes(px["PX"]), norm(px["PX_TYPE"])
+    dx_code, dx_type = codes(dx["DX"]), norm(dx["DX_TYPE"])
+    def by_px(code_set, type_set):
+        return px_code.isin(code_set) & px_type.isin(type_set)
+    def by_dx(code_set, type_set):
+        return dx_code.isin(code_set) & dx_type.isin(type_set)
+    def flag(frame, condition):
+        hits = keys(frame.loc[condition.fillna(False)])
+        return pd.Series([pair in hits for pair in pairs], index=ehr.index, dtype=bool)
+
+    # Code screening families, not a complete or clinically adjudicated value set.
+    ctp = flag(px, by_px(CTP, {"CH"}))
+    ivt = flag(px, (
+        by_px({"9910"}, {"09", "9"})
+        | by_px({"3E03317", "3E04317"}, {"10"})
+        | by_px({"37195", "37201", "37202"}, {"CH"})
+    ))
+    evt = flag(px, (
+        by_px({"3974", "1753", "1754"}, {"09", "9"})
+        | by_px({c for c in EVT_PX if c.startswith("03")}, {"10"})
+        | by_px({"61645"}, {"CH"})
+    ))
+    history = flag(dx, by_dx({"V4588"}, {"09", "9"}) | by_dx({"Z9282"}, {"10"}))
+    stroke_dx = (
+        by_dx({c.replace(".", "").upper() for c in ISCHEMIC_STROKE_ICD9}, {"09", "9"})
+        | by_dx({c.replace(".", "").upper() for c in ISCHEMIC_STROKE_ICD10}, {"10"})
+    )
+    discharge = flag(dx, stroke_dx & norm(dx["DX_SOURCE"]).eq("DI"))
+    d = phenotype_masks(ehr, include_exploratory=True)
+    d1 = d["D1"]
+    lipid = ehr["lipid"].fillna(False).astype(bool)
+    procedure = ivt | evt
+    rules = {
+        "D0 (ICD baseline)": d["D0"],
+        "D1 (CT/MRI AND lipid)": d1,
+        "D3 (MRI AND lipid)": d["D3"],
+        "D0 AND discharge ischemic code": discharge,
+        "D0 AND CTP code": ctp,
+        "D0 AND thrombolytic procedure code": ivt,
+        "D0 AND endovascular procedure code": evt,
+        "D0 AND thrombolysis history/transfer code": history,
+        "D1 OR (CTP AND lipid)": d1 | (ctp & lipid),
+        "D1 OR reperfusion procedure code": d1 | procedure,
+        "D1 OR reperfusion procedure or history/transfer code": d1 | procedure | history,
+        "D1 OR discharge ischemic code": d1 | discharge,
+        "D1 AND discharge ischemic code": d1 & discharge,
+    }
+    rows = []
+    for label, mask in rules.items():
+        positive = int(mask.sum())
+        matched = int((mask & ref_mask).sum())
+        added, removed = mask & ~d1, d1 & ~mask
+        rows.append({
+            "rule": label,
+            "positive": positive,
+            "registry_matched": matched,
+            "PPV_pct": 100 * matched / positive if positive else float("nan"),
+            "capture_pct": 100 * matched / truth_n,
+            "added_vs_D1": int(added.sum()),
+            "added_registry_vs_D1": int((added & ref_mask).sum()),
+            "removed_vs_D1": int(removed.sum()),
+            "removed_registry_vs_D1": int((removed & ref_mask).sum()),
+        })
+    print("\nCODE-SYSTEM-CONCORDANT FEATURE EXTENSIONS (exploratory)")
+    print("All rules are restricted to the same ICD-positive index patients; no D0-negative patients can be recovered.")
+    print("Registry denominator:", truth_n)
+    print("Procedure code type counts in index cohort:")
+    print(px_type.value_counts(dropna=False).to_string())
+    print("Diagnosis code type counts in index cohort:")
+    print(dx_type.value_counts(dropna=False).to_string())
+    print(pd.DataFrame(rows).to_string(index=False, float_format=lambda x: f"{x:.2f}"))
+    print("61645 can represent intracranial thrombectomy and/or thrombolysis; the endovascular flag is not confirmed EVT.")
+    print("History/transfer diagnoses are separate from documented index-encounter procedures.")
+    print("CPT/ICD procedure codes do not establish treatment indication, completeness or medication receipt.")
+    print("No external-center feature results or new primary phenotype definitions are inferred.")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--ehr", required=True)
     p.add_argument("--registry", required=True)
     p.add_argument("--registry-conversion", required=True)
     p.add_argument("--data-dir", type=Path, required=True)
+    p.add_argument("--evaluate-extensions", action="store_true", help="Evaluate focused code-system-concordant D1 extensions")
     a = p.parse_args()
     ehr = pd.read_csv(a.ehr, dtype={"patient_id": "string", "encounter_id": "string"})
     ehr = ehr.loc[window(ehr["admit_date"])].copy()
@@ -183,6 +272,8 @@ def main():
     print("A zero candidate count does not prove clinical absence or complete coding.")
     print("Treatment indication and medication administration are not verified; candidate code hits require review.")
     print("No new clinical feature definition has been validated; no patient identifiers were printed.")
+    if a.evaluate_extensions:
+        report_extensions(ehr, dx, px, pairs, ref_mask, len(truth_set))
 
 
 if __name__ == "__main__":
